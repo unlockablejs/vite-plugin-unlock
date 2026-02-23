@@ -12,6 +12,7 @@ import {
 import { setupWatcher } from "./watcher"
 import { createLogger, normalizePath, stripExtension } from "./utils"
 import { PLUGIN_NAME } from "./constants"
+import { cjsTransformationEngine, CJS_ALLOWLIST } from "./cjs-engine"
 
 /**
  * Create the vite-plugin-unlock plugin.
@@ -35,65 +36,77 @@ import { PLUGIN_NAME } from "./constants"
  * })
  * ```
  */
-export function unlock(userOptions: UnlockOptions): Plugin {
+export function unlock(userOptions: UnlockOptions): Plugin[] {
   const opts = resolveOptions(userOptions)
   const logger = createLogger(opts.debug)
 
+  // ✅ CRITICAL: CJS Engine MUST ALWAYS be included
+  // It transforms CommonJS modules to ESM regardless of targets
+  const plugins: Plugin[] = [cjsTransformationEngine()]
+
   if (opts.targets.length === 0) {
-    logger.warn("No target packages found. Plugin will be inactive.")
-    return { name: PLUGIN_NAME }
+    logger.warn("No target packages found. Only CJS transformation engine will be active.")
+    // ✅ Return with CJS Engine even if no targets
+    return plugins.concat([{ name: PLUGIN_NAME } as Plugin])
   }
 
   // Scan target packages for all component/hook files
   const targetFiles = scanAllTargets(opts, logger)
 
-  // Scan override directories
-  const { flat, namespaced } = scanOverrides(opts, logger)
-
-  // Filter flat overrides to only those matching target files
-  const fileOverrides = new Map<string, string>()
-  for (const [key, overridePath] of flat) {
-    if (targetFiles.has(key)) {
-      fileOverrides.set(key, overridePath)
-    } else {
-      logger.warn(
-        `Override "${key}" does not match any file in target packages — skipped`
-      )
-    }
-  }
-
-  // Detect conflicts in multi-target mode
-  if (opts.targets.length > 1 && fileOverrides.size > 0) {
-    detectConflicts(fileOverrides, targetFiles, opts, logger, scanTarget)
-  }
-
+  // ✅ Initialize state (even with empty targets)
   const state: ResolverState = {
-    flatOverrides: fileOverrides,
-    namespacedOverrides: namespaced,
+    flatOverrides: new Map(),
+    namespacedOverrides: new Map(),
     targetFiles,
   }
 
-  // Log active overrides
-  const totalFileOverrides =
-    fileOverrides.size +
-    [...namespaced.values()].reduce((sum, m) => sum + m.size, 0)
+  // Only scan overrides if we have targets
+  if (opts.targets.length > 0) {
+    // Scan override directories
+    const { flat, namespaced } = scanOverrides(opts, logger)
 
-  if (totalFileOverrides > 0) {
-    logger.info(`Active overrides: ${totalFileOverrides}`)
-    if (fileOverrides.size > 0) {
-      logger.info(`  File-level: ${[...fileOverrides.keys()].join(", ")}`)
+    // Filter flat overrides to only those matching target files
+    const fileOverrides = new Map<string, string>()
+    for (const [key, overridePath] of flat) {
+      if (targetFiles.has(key)) {
+        fileOverrides.set(key, overridePath)
+      } else {
+        logger.warn(
+          `Override "${key}" does not match any file in target packages — skipped`
+        )
+      }
     }
-    for (const [ns, map] of namespaced) {
-      logger.info(`  [${ns}]: ${[...map.keys()].join(", ")}`)
-    }
-  }
 
-  // Log active patches
-  for (const patch of opts.patches) {
-    if (patch.configPath) {
-      logger.info(`Patch: ${patch.configFile} -> ${patch.configPath}`)
-    } else {
-      logger.info(`Patch: ${patch.configFile} (no config file found)`)
+    // Detect conflicts in multi-target mode
+    if (opts.targets.length > 1 && fileOverrides.size > 0) {
+      detectConflicts(fileOverrides, targetFiles, opts, logger, scanTarget)
+    }
+
+    state.flatOverrides = fileOverrides
+    state.namespacedOverrides = namespaced
+
+    // Log active overrides
+    const totalFileOverrides =
+      fileOverrides.size +
+      [...namespaced.values()].reduce((sum, m) => sum + m.size, 0)
+
+    if (totalFileOverrides > 0) {
+      logger.info(`Active overrides: ${totalFileOverrides}`)
+      if (fileOverrides.size > 0) {
+        logger.info(`  File-level: ${[...fileOverrides.keys()].join(", ")}`)
+      }
+      for (const [ns, map] of namespaced) {
+        logger.info(`  [${ns}]: ${[...map.keys()].join(", ")}`)
+      }
+    }
+
+    // Log active patches
+    for (const patch of opts.patches) {
+      if (patch.configPath) {
+        logger.info(`Patch: ${patch.configFile} -> ${patch.configPath}`)
+      } else {
+        logger.info(`Patch: ${patch.configFile} (no config file found)`)
+      }
     }
   }
 
@@ -102,275 +115,296 @@ export function unlock(userOptions: UnlockOptions): Plugin {
   // The plugin keeps only module resolution, overrides, and CSS redirect.
   let hasExternalReactPlugin = false
 
-  return {
+  // Define the main unlock plugin with explicit type
+  const mainPlugin: Plugin = {
     name: PLUGIN_NAME,
     enforce: "pre",
 
-    config(config) {
-      // Allow override directories in Vite's FS access (needed for HMR)
-      config.server = config.server || {}
-      config.server.fs = config.server.fs || {}
-      config.server.fs.allow = config.server.fs.allow || []
-      for (const dir of opts.overrideDirs) {
-        config.server.fs.allow.push(path.resolve(dir))
-      }
+      config(config) {
+        // Allow override directories in Vite's FS access (needed for HMR)
+        config.server = config.server || {}
+        config.server.fs = config.server.fs || {}
+        config.server.fs.allow = config.server.fs.allow || []
+        for (const dir of opts.overrideDirs) {
+          config.server.fs.allow.push(path.resolve(dir))
+        }
 
-      // Exclude targets from pre-bundling
-      config.optimizeDeps = config.optimizeDeps || {}
-      config.optimizeDeps.exclude = config.optimizeDeps.exclude || []
+        // Exclude targets from pre-bundling
+        config.optimizeDeps = config.optimizeDeps || {}
+        config.optimizeDeps.exclude = config.optimizeDeps.exclude || []
 
-      for (const target of opts.targets) {
-        config.optimizeDeps.exclude!.push(target.package)
+        for (const target of opts.targets) {
+          config.optimizeDeps.exclude!.push(target.package)
 
-        // Remove from include (include beats exclude in Vite)
-        if (config.optimizeDeps.include) {
-          config.optimizeDeps.include = config.optimizeDeps.include.filter(
-            (dep) => dep !== target.package
+          // Remove from include (include beats exclude in Vite)
+          if (config.optimizeDeps.include) {
+            config.optimizeDeps.include = config.optimizeDeps.include.filter(
+              (dep) => dep !== target.package
+            )
+          }
+        }
+
+        // Set up aliases for each target
+        config.resolve = config.resolve || {}
+        config.resolve.alias = config.resolve.alias || {}
+
+        for (const target of opts.targets) {
+          if (Array.isArray(config.resolve.alias)) {
+            config.resolve.alias.push({
+              find: target.alias,
+              replacement: target.srcPath,
+            })
+          } else {
+            ;(config.resolve.alias as Record<string, string>)[target.alias] =
+              target.srcPath
+          }
+        }
+
+        // Add target source entries for Vite to discover CJS deps
+        for (const target of opts.targets) {
+          const entryFile = path.join(target.srcPath, "app.tsx")
+          if (fs.existsSync(entryFile)) {
+            const existing = config.optimizeDeps.entries
+            if (Array.isArray(existing)) {
+              existing.push(entryFile)
+            } else if (typeof existing === "string") {
+              config.optimizeDeps.entries = [existing, entryFile]
+            } else {
+              config.optimizeDeps.entries = [entryFile]
+            }
+          }
+        }
+        // Harden: ensure CJS allowlist modules are pre-bundled and treated as noExternal for SSR
+        config.optimizeDeps.include = Array.from(
+          new Set([...(config.optimizeDeps.include || []), ...CJS_ALLOWLIST])
+        )
+
+        config.ssr = config.ssr || {}
+        // ensure noExternal exists and merge allowlist
+        if (!config.ssr.noExternal) config.ssr.noExternal = []
+        config.ssr.noExternal = Array.from(
+          new Set([...(Array.isArray(config.ssr.noExternal) ? config.ssr.noExternal : []), ...CJS_ALLOWLIST])
+        )
+      },
+
+      configResolved(resolvedConfig: ResolvedConfig) {
+        // Detect if a React HMR plugin is already registered.
+        // When present, we skip our own HMR boundary injection and let
+        // React Fast Refresh handle all HMR — avoiding the "double dose"
+        // that causes "Identifier 'prevRefreshReg' has already been declared".
+        hasExternalReactPlugin = resolvedConfig.plugins.some(
+          (p) =>
+            p.name === "vite:react-babel" ||
+            p.name === "vite:react-swc" ||
+            p.name === "vite:react-refresh"
+        )
+
+        if (hasExternalReactPlugin) {
+          logger.info(
+            "React plugin detected — handing over HMR to React Fast Refresh"
           )
         }
-      }
+      },
 
-      // Set up aliases for each target
-      config.resolve = config.resolve || {}
-      config.resolve.alias = config.resolve.alias || {}
+      async resolveId(source, importer) {
+        if (source.startsWith("\0") || !importer || importer.startsWith("\0"))
+          return null
 
-      for (const target of opts.targets) {
-        if (Array.isArray(config.resolve.alias)) {
-          config.resolve.alias.push({
-            find: target.alias,
-            replacement: target.srcPath,
-          })
-        } else {
-          ;(config.resolve.alias as Record<string, string>)[target.alias] =
-            target.srcPath
-        }
-      }
+        const target = findImporterTarget(importer, opts)
 
-      // Add target source entries for Vite to discover CJS deps
-      for (const target of opts.targets) {
-        const entryFile = path.join(target.srcPath, "app.tsx")
-        if (fs.existsSync(entryFile)) {
-          const existing = config.optimizeDeps.entries
-          if (Array.isArray(existing)) {
-            existing.push(entryFile)
-          } else if (typeof existing === "string") {
-            config.optimizeDeps.entries = [existing, entryFile]
-          } else {
-            config.optimizeDeps.entries = [entryFile]
+        if (target) {
+          // Importer is inside a target package
+
+          // 1. File-level override
+          const basename = stripExtension(path.basename(source))
+          if (basename && basename !== "index") {
+            const nsOverrides = state.namespacedOverrides.get(target.package)
+            if (nsOverrides?.has(basename)) {
+              const p = nsOverrides.get(basename)!
+              logger.info(
+                `Override [${target.package}]: ${basename} -> ${path.basename(p)}`
+              )
+              return p
+            }
+            if (state.flatOverrides.has(basename)) {
+              const p = state.flatOverrides.get(basename)!
+              logger.info(`Override: ${basename} -> ${path.basename(p)}`)
+              return p
+            }
           }
-        }
-      }
-    },
 
-    configResolved(resolvedConfig: ResolvedConfig) {
-      // Detect if a React HMR plugin is already registered.
-      // When present, we skip our own HMR boundary injection and let
-      // React Fast Refresh handle all HMR — avoiding the "double dose"
-      // that causes "Identifier 'prevRefreshReg' has already been declared".
-      hasExternalReactPlugin = resolvedConfig.plugins.some(
-        (p) =>
-          p.name === "vite:react-babel" ||
-          p.name === "vite:react-swc" ||
-          p.name === "vite:react-refresh"
-      )
-
-      if (hasExternalReactPlugin) {
-        logger.info(
-          "React plugin detected — handing over HMR to React Fast Refresh"
-        )
-      }
-    },
-
-    async resolveId(source, importer) {
-      if (source.startsWith("\0") || !importer || importer.startsWith("\0"))
-        return null
-
-      const target = findImporterTarget(importer, opts)
-
-      if (target) {
-        // Importer is inside a target package
-
-        // 1. File-level override
-        const basename = stripExtension(path.basename(source))
-        if (basename && basename !== "index") {
-          const nsOverrides = state.namespacedOverrides.get(target.package)
-          if (nsOverrides?.has(basename)) {
-            const p = nsOverrides.get(basename)!
-            logger.info(
-              `Override [${target.package}]: ${basename} -> ${path.basename(p)}`
-            )
-            return p
+          // 2. Entry redirect — only for imports of the target package itself
+          if (
+            source === target.package ||
+            source.startsWith(target.package + "/")
+          ) {
+            const resolved = await this.resolve(source, importer, {
+              skipSelf: true,
+            })
+            if (resolved) {
+              const redirect = resolveEntryRedirect(
+                resolved.id,
+                opts,
+                logger
+              )
+              if (redirect) return redirect
+            }
           }
-          if (state.flatOverrides.has(basename)) {
-            const p = state.flatOverrides.get(basename)!
-            logger.info(`Override: ${basename} -> ${path.basename(p)}`)
-            return p
-          }
+
+          return null
         }
 
-        // 2. Entry redirect — only for imports of the target package itself
-        if (
-          source === target.package ||
-          source.startsWith(target.package + "/")
-        ) {
+        // Importer is NOT in a target package — entry redirect only
+        for (const target of opts.targets) {
+          if (
+            source !== target.package &&
+            !source.startsWith(target.package + "/")
+          )
+            continue
+
           const resolved = await this.resolve(source, importer, {
             skipSelf: true,
           })
-          if (resolved) {
-            const redirect = resolveEntryRedirect(
-              resolved.id,
-              opts,
-              logger
-            )
+        if (resolved) {
+            const redirect = resolveEntryRedirect(resolved.id, opts, logger)
             if (redirect) return redirect
           }
         }
 
         return null
-      }
+      },
 
-      // Importer is NOT in a target package — entry redirect only
-      for (const target of opts.targets) {
-        if (
-          source !== target.package &&
-          !source.startsWith(target.package + "/")
-        )
-          continue
+      load(id) {
+        const target = findImporterTarget(id, opts)
+        if (!target) return null
 
-        const resolved = await this.resolve(source, importer, {
-          skipSelf: true,
-        })
-        if (resolved) {
-          const redirect = resolveEntryRedirect(resolved.id, opts, logger)
-          if (redirect) return redirect
+        const basename = stripExtension(path.basename(id))
+        if (!basename || basename === "index") return null
+
+        // 1. File-level override
+        const nsOverrides = state.namespacedOverrides.get(target.package)
+        const overridePath =
+          nsOverrides?.get(basename) ?? state.flatOverrides.get(basename)
+        if (overridePath && fs.existsSync(overridePath)) {
+          this.addWatchFile(overridePath)
+
+          const normalizedPath = normalizePath(overridePath).replace(/"/g, '\\"')
+          logger.info(
+            `Load override: ${basename} -> ${path.basename(overridePath)}`
+          )
+          return `export { default } from "${normalizedPath}"\nexport * from "${normalizedPath}"`
         }
-      }
 
-      return null
-    },
+        // 2. Patches: apply code transformation driven by a config file
+        const normalizedId = normalizePath(id)
+        for (const patch of opts.patches) {
+          if (!patch.target.test(normalizedId)) continue
+          if (!patch.configPath || !fs.existsSync(patch.configPath)) continue
 
-    load(id) {
-      const target = findImporterTarget(id, opts)
-      if (!target) return null
-
-      const basename = stripExtension(path.basename(id))
-      if (!basename || basename === "index") return null
-
-      // 1. File-level override
-      const nsOverrides = state.namespacedOverrides.get(target.package)
-      const overridePath =
-        nsOverrides?.get(basename) ?? state.flatOverrides.get(basename)
-      if (overridePath && fs.existsSync(overridePath)) {
-        this.addWatchFile(overridePath)
-
-        const normalizedPath = normalizePath(overridePath).replace(/"/g, '\\"')
-        logger.info(
-          `Load override: ${basename} -> ${path.basename(overridePath)}`
-        )
-        return `export { default } from "${normalizedPath}"\nexport * from "${normalizedPath}"`
-      }
-
-      // 2. Patches: apply code transformation driven by a config file
-      const normalizedId = normalizePath(id)
-      for (const patch of opts.patches) {
-        if (!patch.target.test(normalizedId)) continue
-        if (!patch.configPath || !fs.existsSync(patch.configPath)) continue
-
-        this.addWatchFile(patch.configPath)
-        let original: string
-        try {
-          original = fs.readFileSync(id, "utf-8")
-        } catch (err) {
-          logger.error(`Failed to read file for patching: ${id}`)
-          return null
+          this.addWatchFile(patch.configPath)
+          let original: string
+          try {
+            original = fs.readFileSync(id, "utf-8")
+          } catch (err) {
+            logger.error(`Failed to read file for patching: ${id}`)
+            return null
+          }
+          const patched = patch.apply(original, patch.configPath)
+          logger.info(
+            `Patch applied: ${path.basename(id)} via ${patch.configFile}`
+          )
+          return { code: patched, map: null }
         }
-        const patched = patch.apply(original, patch.configPath)
-        logger.info(
-          `Patch applied: ${path.basename(id)} via ${patch.configFile}`
-        )
-        return { code: patched, map: null }
-      }
 
-      return null
-    },
+        return null
+      },
 
-    transform(code, id) {
-      // Target-level transforms: CSS redirect (always) + entry boundary (only without React plugin)
-      for (const target of opts.targets) {
-        if (!target.hmr || !target.entryFilePath) continue
+      transform(code, id) {
+        // Target-level transforms: CSS redirect (always) + entry boundary (only without React plugin)
+        for (const target of opts.targets) {
+          if (!target.hmr || !target.entryFilePath) continue
 
-        const normId = normalizePath(id)
-        const normEntry = normalizePath(target.entryFilePath)
-        if (normId !== normEntry) continue
+          const normId = normalizePath(id)
+          const normEntry = normalizePath(target.entryFilePath)
+          if (normId !== normEntry) continue
 
-        let modified = false
+          let modified = false
 
-        // CSS redirect is always needed — it avoids Tailwind reprocessing,
-        // independent of HMR strategy.
-        if (target.hmr.cssRedirect) {
-          const { from, to } = target.hmr.cssRedirect
-          const importPattern = `import "${from}"`
-          if (code.includes(importPattern)) {
-            code = code.replace(importPattern, `import "${to}"`)
-            logger.info(`CSS rewritten: ${from} -> ${to}`)
+          // CSS redirect is always needed — it avoids Tailwind reprocessing,
+          // independent of HMR strategy.
+          if (target.hmr.cssRedirect) {
+            const { from, to } = target.hmr.cssRedirect
+            const importPattern = `import "${from}"`
+            if (code.includes(importPattern)) {
+              code = code.replace(importPattern, `import "${to}"`)
+              logger.info(`CSS rewritten: ${from} -> ${to}`)
+              modified = true
+            }
+          }
+
+          // Entry boundary: ALWAYS inject. The entry file lives in node_modules,
+          // which @vitejs/plugin-react excludes by default — so React Fast Refresh
+          // never touches it. Without our boundary, HMR changes propagate to the
+          // root and cause unnecessary full-page reloads.
+          if (target.hmr.entryBoundary) {
+            code += "\nif (import.meta.hot) { import.meta.hot.accept() }"
+            logger.info(
+              `HMR boundary injected: ${target.package} entry`
+            )
             modified = true
           }
+
+          if (modified) return { code, map: null }
         }
 
-        // Entry boundary: ALWAYS inject. The entry file lives in node_modules,
-        // which @vitejs/plugin-react excludes by default — so React Fast Refresh
-        // never touches it. Without our boundary, HMR changes propagate to the
-        // root and cause unnecessary full-page reloads.
-        if (target.hmr.entryBoundary) {
-          code += "\nif (import.meta.hot) { import.meta.hot.accept() }"
-          logger.info(
-            `HMR boundary injected: ${target.package} entry`
-          )
-          modified = true
-        }
-
-        if (modified) return { code, map: null }
-      }
-
-      // Content-based HMR boundaries: only inject when NO React plugin handles HMR.
-      // React Fast Refresh already self-accepts React component modules.
-      if (!hasExternalReactPlugin && opts.hmrBoundaries.length > 0) {
-        const normId = normalizePath(id)
-        if (!normId.includes("/node_modules/")) {
-          const needsBoundary = opts.hmrBoundaries.some((p) =>
-            code.includes(p)
-          )
-          if (needsBoundary) {
-            logger.info(
-              `HMR boundary injected: ${path.basename(id)}`
+        // Content-based HMR boundaries: only inject when NO React plugin handles HMR.
+        // React Fast Refresh already self-accepts React component modules.
+        if (!hasExternalReactPlugin && opts.hmrBoundaries.length > 0) {
+          const normId = normalizePath(id)
+          if (!normId.includes("/node_modules/")) {
+            const needsBoundary = opts.hmrBoundaries.some((p) =>
+              code.includes(p)
             )
-            return {
-              code:
-                code +
-                "\nif (import.meta.hot) { import.meta.hot.accept() }",
-              map: null,
+            if (needsBoundary) {
+              logger.info(
+                `HMR boundary injected: ${path.basename(id)}`
+              )
+              return {
+                code:
+                  code +
+                  "\nif (import.meta.hot) { import.meta.hot.accept() }",
+                map: null,
+              }
             }
           }
         }
-      }
 
-      return null
-    },
+        return null
+      },
 
-    configureServer(server) {
-      const fsConfig = server.config.server?.fs
-      if (fsConfig && Array.isArray(fsConfig.allow)) {
-        for (const dir of opts.overrideDirs) {
-          const resolved = path.resolve(dir)
-          if (!fsConfig.allow.includes(resolved)) {
-            fsConfig.allow.push(resolved)
+      configureServer(server) {
+        const fsConfig = server.config.server?.fs
+        if (fsConfig && Array.isArray(fsConfig.allow)) {
+          for (const dir of opts.overrideDirs) {
+            const resolved = path.resolve(dir)
+            if (!fsConfig.allow.includes(resolved)) {
+              fsConfig.allow.push(resolved)
+            }
           }
         }
-      }
 
-      setupWatcher(server, state, opts, logger)
-    },
-  }
+        setupWatcher(server, state, opts, logger)
+      },
+    }
+
+  return [
+    // ✅ CJS Transformation Engine: runs FIRST (enforce: 'pre')
+    // Wraps CommonJS modules in ESM containers to prevent import errors
+    cjsTransformationEngine(),
+
+    // ✅ Main Unlock Plugin: runs after CJS engine
+    mainPlugin,
+  ]
 }
 
 /**

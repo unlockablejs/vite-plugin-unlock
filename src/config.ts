@@ -129,6 +129,11 @@ export function findConfigFile(
  * Resolve and normalize all plugin options.
  */
 export function resolveOptions(options: UnlockOptions): ResolvedOptions {
+  // ✅ Validate input options
+  if (!options || typeof options !== 'object') {
+    options = {}
+  }
+
   const extensions = options.extensions ?? DEFAULT_EXTENSIONS
 
   const overrideInput = options.overrides ?? DEFAULT_OVERRIDE_DIR
@@ -137,10 +142,21 @@ export function resolveOptions(options: UnlockOptions): ResolvedOptions {
   ).map((dir) => path.resolve(process.cwd(), dir))
 
   const targets: ResolvedTarget[] = []
-  for (const input of options.targets) {
-    const resolved = resolveTarget(input)
-    if (resolved) {
-      targets.push(resolved)
+  // ✅ Robust target validation
+  if (options.targets) {
+    if (!Array.isArray(options.targets)) {
+      throw new Error('[unlock] options.targets must be an array')
+    }
+    
+    for (const input of options.targets) {
+      try {
+        const resolved = resolveTarget(input)
+        if (resolved) {
+          targets.push(resolved)
+        }
+      } catch (err) {
+        console.warn(`[unlock] Failed to resolve target:`, err)
+      }
     }
   }
 
