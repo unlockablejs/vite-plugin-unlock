@@ -13,6 +13,23 @@ export interface MedusaPresetOptions {
    * @default false
    */
   debug?: boolean
+
+  /**
+   * Vite optimizeDeps overrides.
+   * Use `include` to declare CJS dependencies that overrides introduce,
+   * so Vite pre-bundles them on startup instead of discovering them at runtime.
+   *
+   * @example { include: ["qs"] }
+   */
+  optimizeDeps?: { include?: string[] }
+
+  /**
+   * Automatically collect CJS dependencies of unlocked target packages
+   * and add them to Vite's `optimizeDeps.include`.
+   *
+   * @default true
+   */
+  autoOptimizeDeps?: boolean
 }
 
 /**
@@ -38,6 +55,8 @@ export function medusa(options?: MedusaPresetOptions): UnlockOptions {
   const {
     overrides = "./src/admin/overrides",
     debug = false,
+    optimizeDeps,
+    autoOptimizeDeps,
   } = options ?? {}
 
   return {
@@ -54,6 +73,8 @@ export function medusa(options?: MedusaPresetOptions): UnlockOptions {
     ],
     overrides,
     debug,
+    optimizeDeps,
+    autoOptimizeDeps,
     hmrBoundaries: [
       "defineRouteConfig",
       "defineWidgetConfig",

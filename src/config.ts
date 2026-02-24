@@ -79,12 +79,14 @@ function resolveTarget(input: UnlockTargetInput): ResolvedTarget | null {
           alias: generateAlias(input),
           srcDir: DEFAULT_SRC_DIR,
           srcPath: "",
+          packageDir: "",
         }
       : {
           package: input.package,
           alias: input.alias ?? generateAlias(input.package),
           srcDir: input.srcDir ?? DEFAULT_SRC_DIR,
           srcPath: "",
+          packageDir: "",
           entryRedirect: input.entryRedirect,
           hmr: input.hmr,
         }
@@ -94,10 +96,14 @@ function resolveTarget(input: UnlockTargetInput): ResolvedTarget | null {
 
   target.srcPath = srcPath
 
+  // Determine package root: if srcPath ends with srcDir, strip it; otherwise it IS the root
+  target.packageDir = srcPath.endsWith(path.sep + target.srcDir)
+    ? path.resolve(srcPath, "..")
+    : srcPath
+
   // Pre-compute entry file path for HMR transforms
   if (target.entryRedirect && target.hmr) {
-    const pkgDir = path.dirname(srcPath)
-    const entryFile = path.resolve(pkgDir, target.entryRedirect.to)
+    const entryFile = path.resolve(target.packageDir, target.entryRedirect.to)
     if (fs.existsSync(entryFile)) {
       target.entryFilePath = entryFile
     }
@@ -161,5 +167,9 @@ export function resolveOptions(options: UnlockOptions): ResolvedOptions {
     extensionSet: new Set(extensions),
     patches,
     hmrBoundaries: options.hmrBoundaries ?? [],
+    optimizeDeps: {
+      include: options.optimizeDeps?.include ?? [],
+    },
+    autoOptimizeDeps: options.autoOptimizeDeps ?? true,
   }
 }

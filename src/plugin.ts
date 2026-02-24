@@ -10,7 +10,7 @@ import {
   findImporterTarget,
 } from "./resolver"
 import { setupWatcher } from "./watcher"
-import { createLogger, normalizePath, stripExtension } from "./utils"
+import { createLogger, normalizePath, stripExtension, collectCjsDeps } from "./utils"
 import { PLUGIN_NAME } from "./constants"
 
 /**
@@ -128,6 +128,38 @@ export function unlock(userOptions: UnlockOptions): Plugin {
             (dep) => dep !== target.package
           )
         }
+      }
+
+      // Auto-collect CJS deps from target packages for pre-bundling.
+      // When a target is excluded from optimizeDeps, its source files are
+      // served raw — any CJS dep they import must be separately pre-bundled.
+      if (opts.autoOptimizeDeps) {
+        const autoDeps: string[] = []
+        for (const target of opts.targets) {
+          const cjsDeps = collectCjsDeps(target.packageDir)
+          for (const dep of cjsDeps) {
+            if (opts.targets.some((t) => t.package === dep)) continue
+            if (!autoDeps.includes(dep)) autoDeps.push(dep)
+          }
+        }
+        if (autoDeps.length > 0) {
+          config.optimizeDeps.include = config.optimizeDeps.include || []
+          config.optimizeDeps.include.push(...autoDeps)
+          logger.info(
+            `Auto-included ${autoDeps.length} CJS deps for pre-bundling`
+          )
+        }
+      }
+
+      // Add user-declared deps to optimizeDeps.include for upfront pre-bundling
+      if (opts.optimizeDeps.include.length > 0) {
+        config.optimizeDeps.include = config.optimizeDeps.include || []
+        config.optimizeDeps.include.push(...opts.optimizeDeps.include)
+      }
+
+      // Deduplicate optimizeDeps.include
+      if (config.optimizeDeps.include) {
+        config.optimizeDeps.include = [...new Set(config.optimizeDeps.include)]
       }
 
       // Set up aliases for each target

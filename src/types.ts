@@ -112,6 +112,26 @@ export interface UnlockOptions {
    * @example ["defineRouteConfig", "defineWidgetConfig"]
    */
   hmrBoundaries?: string[]
+  /**
+   * Vite optimizeDeps overrides.
+   * Use `include` to declare CJS dependencies that overrides introduce,
+   * so Vite pre-bundles them on startup instead of discovering them at runtime
+   * (which causes full-page reloads).
+   *
+   * @example { include: ["qs", "lodash"] }
+   */
+  optimizeDeps?: { include?: string[] }
+  /**
+   * Automatically collect CJS dependencies of unlocked target packages
+   * and add them to Vite's `optimizeDeps.include`.
+   *
+   * When a target is excluded from pre-bundling, its source files are served
+   * raw to the browser. Any CJS dependency they import must be separately
+   * pre-bundled. This option automates that discovery.
+   *
+   * @default true
+   */
+  autoOptimizeDeps?: boolean
 }
 
 /**
@@ -122,6 +142,8 @@ export interface ResolvedTarget {
   alias: string
   srcDir: string
   srcPath: string
+  /** Absolute path to the package root (where package.json lives) */
+  packageDir: string
   entryRedirect?: { from: string; to: string }
   hmr?: TargetHmrConfig
   /** Pre-computed absolute path to the entry file (when entryRedirect is set) */
@@ -141,6 +163,8 @@ export interface ResolvedOptions {
   extensionSet: Set<string>
   patches: ResolvedPatch[]
   hmrBoundaries: string[]
+  optimizeDeps: { include: string[] }
+  autoOptimizeDeps: boolean
 }
 
 /**
